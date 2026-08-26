@@ -1,7 +1,7 @@
 {
-  "upstream": "https",
+  "upstream": "https://github.com/FireRedTeam/FireRed-OCR",
   "module_id": "firered-ocr",
-  "module_name": "//github.com/FireRedTeam/FireRed-OCR:FireRed-OCR 文档识别",
+  "module_name": "FireRed-OCR 文档识别",
   "module_version": "0.2.0",
   "adapted_from": "https://github.com/PegionFish/EntryPoint",
   "entrypoint_commit": "d74d40f1",
