@@ -4,8 +4,8 @@
   "module_name": "FireRed-OCR 文档识别",
   "module_version": "0.2.0",
   "adapted_from": "https://github.com/PegionFish/EntryPoint",
-  "entrypoint_commit": "d74d40f1",
-  "synced_at": "2026-08-26",
+  "entrypoint_commit": "ed280bcc",
+  "synced_at": "2026-12-18",
   "models": [
     "firered-ocr-2b"
   ],

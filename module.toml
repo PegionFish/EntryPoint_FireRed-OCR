@@ -38,6 +38,7 @@ cuda = { CUDA_VISIBLE_DEVICES = "{device_index}" }
 
 [[models]]
 id = "fire-red-ocr"
+capabilities = ["recognize", "recognize_pdf"]
 name = "FireRed-OCR-2B (默认)"
 source = "huggingface"
 repo_id = "FireRedTeam/FireRed-OCR"
@@ -59,6 +60,8 @@ ready_timeout_secs = 240
 
 [[interface.capabilities]]
 name = "recognize"
+extension = "image.ocr"
+model_override = true
 description = "文档图片转 Markdown（模型输出纯文本 Markdown，无坐标框/置信度）"
 input_type = "image"
 output_type = "json"
@@ -77,6 +80,7 @@ output_format = { type = "select", options = ["json", "text", "md"], default = "
 # 属越权需求，待 INT 统一后启用；缺失时适配器返回 500 明确错误。
 [[interface.capabilities]]
 name = "recognize_pdf"
+model_override = true
 description = "PDF/图片 → 多页合并 Markdown（PDF 按 DPI 逐页渲染，逐页复用 recognize 的模型与提示词；`## Page {n}` 分隔，源 app.py 格式）"
 input_type = "file"
 output_type = "json"

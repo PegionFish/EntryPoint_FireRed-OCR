@@ -45,6 +45,7 @@ EP_PORT = int(os.getenv("EP_PORT", "8000"))
 EP_BACKEND = os.getenv("EP_BACKEND", "cuda").lower()
 EP_DEVICE_INDEX = os.getenv("EP_DEVICE_INDEX", "0")
 EP_MODEL_DIR = os.getenv("EP_MODEL_DIR", "")
+EP_MODELS_ROOT = os.getenv("EP_MODELS_ROOT", "")
 EP_MODEL_ID = os.getenv("EP_MODEL_ID", "")
 EP_MODULE_ID = os.getenv("EP_MODULE_ID", "firered-ocr")
 
@@ -126,6 +127,69 @@ class ModelNotReady(RuntimeError):
     pass
 
 
+class ModelSelectionError(ValueError):
+    """params.model 指定了未知变体（→400 INVALID_PARAMS）。"""
+
+
+# 请求级模型变体覆盖：仅单模型 fire-red-ocr（target_dir=firered-ocr-2b），
+# 两个 capability（recognize / recognize_pdf）都由它服务。
+MODEL_TARGET_DIRS: dict[str, str] = {"fire-red-ocr": "firered-ocr-2b"}
+MODEL_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "fire-red-ocr": ("recognize", "recognize_pdf"),
+}
+
+
+def _requested_model(params: dict | None) -> str:
+    """读取请求级 params.model；缺省/空串 → 空串（保持激活变体行为）。"""
+    raw = (params or {}).get("model")
+    return str(raw).strip() if raw is not None else ""
+
+
+def _validate_requested_model(params: dict | None, capability: str) -> str:
+    """校验 params.model，返回规范化 id；缺省返回空串。"""
+    model = _requested_model(params)
+    if not model:
+        return ""
+    if model not in MODEL_TARGET_DIRS:
+        raise ModelSelectionError(
+            f"未知的模型变体: {model!r}；可选: {', '.join(MODEL_TARGET_DIRS)}"
+        )
+    if capability not in MODEL_CAPABILITIES[model]:
+        raise ModelSelectionError(
+            f"模型变体 {model!r} 不支持 capability {capability!r}"
+        )
+    return model
+
+
+def _resolve_model_dir(model_param: str = "") -> Path | None:
+    """解析模型目录。缺省/空 model_param 完全保持激活变体行为（EP_MODEL_DIR）。
+
+    显式请求变体时：EP_MODELS_ROOT/<target_dir> 优先；仅当请求 id ==
+    EP_MODEL_ID（或环境未注入 EP_MODEL_ID）时才回退 EP_MODEL_DIR。
+    """
+    requested = (model_param or "").strip()
+    if requested:
+        if requested not in MODEL_TARGET_DIRS:
+            raise ModelSelectionError(
+                f"未知的模型变体: {requested!r}；可选: {', '.join(MODEL_TARGET_DIRS)}"
+            )
+        target = MODEL_TARGET_DIRS.get(requested)
+        if target and EP_MODELS_ROOT:
+            cand = Path(EP_MODELS_ROOT) / target
+            if cand.is_dir():
+                return cand
+        if (
+            EP_MODEL_DIR
+            and (requested == EP_MODEL_ID or not EP_MODEL_ID)
+            and Path(EP_MODEL_DIR).is_dir()
+        ):
+            return Path(EP_MODEL_DIR)
+        return None
+    if EP_MODEL_DIR and Path(EP_MODEL_DIR).is_dir():
+        return Path(EP_MODEL_DIR)
+    return None
+
+
 def _resolve_device() -> tuple[str, Any]:
     """EP_BACKEND -> torch 设备与精度。cuda 走 BF16，cpu 回退 FP32。"""
     import torch
@@ -147,31 +211,69 @@ def _resolve_device() -> tuple[str, Any]:
 _model_lock = threading.Lock()
 _model: Any = None
 _processor: Any = None
+_model_dir: str | None = None
 
 
-def _get_model():
-    global _model, _processor
+def _get_model(model_param: str = ""):
+    global _model, _processor, _model_dir
 
-    if _model is not None and _processor is not None:
+    resolved = _resolve_model_dir(model_param)
+    desired = str(resolved) if resolved is not None else ""
+
+    if (
+        _model is not None
+        and _processor is not None
+        and desired
+        and _model_dir == desired
+    ):
         return _model, _processor
 
     with _model_lock:
-        if _model is not None and _processor is not None:
+        if (
+            _model is not None
+            and _processor is not None
+            and desired
+            and _model_dir == desired
+        ):
             return _model, _processor
 
-        if not EP_MODEL_DIR or not Path(EP_MODEL_DIR).is_dir():
+        if not desired:
+            requested = (model_param or "").strip()
+            expected = (
+                f"<EP_MODELS_ROOT>/{MODEL_TARGET_DIRS.get(requested, '?')}/"
+                if requested
+                else "EP_MODEL_DIR"
+            )
             raise ModelNotReady(
-                f"MODEL_NOT_LOADED: model directory not found: '{EP_MODEL_DIR}'. "
-                "Download the model via the platform model manager "
-                "(huggingface:modelscope = FireRedTeam/FireRed-OCR) and restart the module."
+                f"MODEL_NOT_LOADED: model directory not found for "
+                f"{requested or EP_MODEL_ID or 'active variant'} "
+                f"(expected {expected}; EP_MODEL_DIR='{EP_MODEL_DIR}'). "
+                "Import the model via the platform model manager "
+                "(huggingface:modelscope = FireRedTeam/FireRed-OCR)."
             )
 
         import torch
         from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
+        if _model is not None and _model_dir != desired:
+            # 单模型：仅当同一变体解析到不同目录时重载（释放旧权重）。
+            logger.info(
+                "FireRed-OCR model directory changed (%s -> %s); reloading",
+                _model_dir,
+                desired,
+            )
+            _model = None
+            _processor = None
+            _model_dir = None
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+
         device, dtype = _resolve_device()
         logger.info(
-            "Loading FireRed-OCR from %s onto %s (%s)", EP_MODEL_DIR, device, dtype
+            "Loading FireRed-OCR from %s onto %s (%s)", desired, device, dtype
         )
         start = time.time()
 
@@ -179,19 +281,20 @@ def _get_model():
         load_kwargs: dict[str, Any] = dict(low_cpu_mem_usage=True)
         try:
             model = Qwen3VLForConditionalGeneration.from_pretrained(
-                EP_MODEL_DIR, dtype=dtype, **load_kwargs
+                desired, dtype=dtype, **load_kwargs
             )
         except TypeError:
             model = Qwen3VLForConditionalGeneration.from_pretrained(
-                EP_MODEL_DIR, torch_dtype=dtype, **load_kwargs
+                desired, torch_dtype=dtype, **load_kwargs
             )
         model = model.to(device)
         model.eval()
 
-        processor = AutoProcessor.from_pretrained(EP_MODEL_DIR)
+        processor = AutoProcessor.from_pretrained(desired)
 
         _model = model
         _processor = processor
+        _model_dir = desired
         logger.info("FireRed-OCR ready in %.1fs", time.time() - start)
         return _model, _processor
 
@@ -231,11 +334,16 @@ def _normalize_languages(raw: Any) -> list[str]:
     return [s.strip() for s in items if s and s.strip()]
 
 
-def _run_ocr(image_path: str, languages: list[str], max_new_tokens: int) -> str:
+def _run_ocr(
+    image_path: str,
+    languages: list[str],
+    max_new_tokens: int,
+    model_param: str = "",
+) -> str:
     import torch
     from PIL import Image
 
-    model, processor = _get_model()
+    model, processor = _get_model(model_param)
 
     image = Image.open(image_path)
     image.load()
@@ -341,7 +449,10 @@ def _render_pdf(pdf_path: str, dpi: int, limit: int = 0) -> list[Any]:
 
 
 def _ocr_page_parts(
-    images: list[Any], languages: list[str], max_new_tokens: int
+    images: list[Any],
+    languages: list[str],
+    max_new_tokens: int,
+    model_param: str = "",
 ) -> list[str]:
     """逐页 OCR → `## Page {n}` 片段（源 app.py ocr_pdf_stream 合并格式）。"""
     parts: list[str] = []
@@ -352,7 +463,7 @@ def _ocr_page_parts(
                 page_image = page_image.convert("RGB")
             page_path = os.path.join(workdir, f"page_{idx:04d}.png")
             page_image.save(page_path, format="PNG")
-            page_md = _run_ocr(page_path, languages, max_new_tokens)
+            page_md = _run_ocr(page_path, languages, max_new_tokens, model_param)
             parts.append(f"## Page {idx}\n\n{page_md}\n\n---\n")
             logger.info("Page %d/%d OCR done (%d chars)", idx, len(images), len(page_md))
             _EpProgress().report(
@@ -370,18 +481,22 @@ def _run_ocr_pdf(
     max_new_tokens: int,
     dpi: int,
     max_pages: int,
+    model_param: str = "",
 ) -> tuple[str, int]:
     """PDF 逐页 OCR：渲染 → 逐页复用 _run_ocr → `## Page {n}`+`---` 合并。"""
     images = _render_pdf(pdf_path, dpi, limit=max_pages)
     if not images:
         raise RuntimeError("PDF 渲染为空：未获得任何页面图片")
     _EpProgress().report(10, f"pdf rendered {len(images)} pages")
-    parts = _ocr_page_parts(images, languages, max_new_tokens)
+    parts = _ocr_page_parts(images, languages, max_new_tokens, model_param)
     return "\n".join(parts), len(parts)
 
 
 def _run_ocr_image_page(
-    image_path: str, languages: list[str], max_new_tokens: int
+    image_path: str,
+    languages: list[str],
+    max_new_tokens: int,
+    model_param: str = "",
 ) -> tuple[str, int]:
     """recognize_pdf 的图片输入分支：单图按单页合并（§4.3「输入 pdf/image」）。"""
     from PIL import Image
@@ -390,7 +505,7 @@ def _run_ocr_image_page(
     img.load()
     if img.mode != "RGB":
         img = img.convert("RGB")
-    parts = _ocr_page_parts([img], languages, max_new_tokens)
+    parts = _ocr_page_parts([img], languages, max_new_tokens, model_param)
     return "\n".join(parts), 1
 
 
@@ -482,7 +597,7 @@ def _validate_pdf_input(input_path: str) -> None:
         )
 
 
-async def _recognize(image_path: str, params: dict) -> dict:
+async def _recognize(image_path: str, params: dict, model_param: str = "") -> dict:
     started = time.time()
 
     languages = _normalize_languages(params.get("languages"))
@@ -493,7 +608,17 @@ async def _recognize(image_path: str, params: dict) -> dict:
 
     try:
         text = await run_in_threadpool(
-            _run_ocr, image_path, languages, max_new_tokens
+            _run_ocr, image_path, languages, max_new_tokens, model_param
+        )
+    except ModelNotReady as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "error",
+                "error_code": "MODEL_NOT_LOADED",
+                "message": "Model weights not available for the requested variant",
+                "detail": str(exc),
+            },
         )
     except HTTPException:
         raise
@@ -541,7 +666,9 @@ async def _recognize(image_path: str, params: dict) -> dict:
     }
 
 
-async def _recognize_pdf(input_path: str, params: dict) -> dict:
+async def _recognize_pdf(
+    input_path: str, params: dict, model_param: str = ""
+) -> dict:
     """recognize_pdf 主流程（冻结契约 A7）：PDF/图片 → 多页合并 Markdown。
 
     dpi 钳制 150-600（默认 300）；max_pages 钳制 0-200（0=全部）；
@@ -565,12 +692,32 @@ async def _recognize_pdf(input_path: str, params: dict) -> dict:
     try:
         if is_pdf:
             text, pages = await run_in_threadpool(
-                _run_ocr_pdf, input_path, languages, max_new_tokens, dpi, max_pages
+                _run_ocr_pdf,
+                input_path,
+                languages,
+                max_new_tokens,
+                dpi,
+                max_pages,
+                model_param,
             )
         else:
             text, pages = await run_in_threadpool(
-                _run_ocr_image_page, input_path, languages, max_new_tokens
+                _run_ocr_image_page,
+                input_path,
+                languages,
+                max_new_tokens,
+                model_param,
             )
+    except ModelNotReady as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "error",
+                "error_code": "MODEL_NOT_LOADED",
+                "message": "Model weights not available for the requested variant",
+                "detail": str(exc),
+            },
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -673,6 +820,8 @@ async def predict_recognize(
 
         _validate_image_path(image_path)
 
+        model_param = _validate_requested_model(params, "recognize")
+
         if _state == "error":
             raise HTTPException(
                 status_code=503,
@@ -684,8 +833,18 @@ async def predict_recognize(
                 },
             )
 
-        return JSONResponse(content=await _recognize(image_path, params))
+        return JSONResponse(content=await _recognize(image_path, params, model_param))
 
+    except ModelSelectionError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "status": "error",
+                "error_code": "INVALID_PARAMS",
+                "message": str(exc),
+                "detail": None,
+            },
+        )
     except HTTPException:
         raise
     finally:
@@ -754,6 +913,8 @@ async def predict_recognize_pdf(
 
         _validate_pdf_input(input_path)
 
+        model_param = _validate_requested_model(params, "recognize_pdf")
+
         if _state == "error":
             raise HTTPException(
                 status_code=503,
@@ -765,8 +926,20 @@ async def predict_recognize_pdf(
                 },
             )
 
-        return JSONResponse(content=await _recognize_pdf(input_path, params))
+        return JSONResponse(
+            content=await _recognize_pdf(input_path, params, model_param)
+        )
 
+    except ModelSelectionError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "status": "error",
+                "error_code": "INVALID_PARAMS",
+                "message": str(exc),
+                "detail": None,
+            },
+        )
     except HTTPException:
         raise
     finally:
@@ -819,6 +992,12 @@ async def info():
                         "options": ["json", "text", "md"],
                         "default": "json",
                     },
+                    "model": {
+                        "type": "select",
+                        "options": ["fire-red-ocr"],
+                        "default": "",
+                        "description": "请求级模型变体覆盖（留空=使用激活变体）",
+                    },
                 },
             },
             {
@@ -849,6 +1028,12 @@ async def info():
                         "options": ["json", "md"],
                         "default": "json",
                         "description": "md 配合执行器注入的 output_path 输出 md 文件产物（MODULE_SPEC §5）",
+                    },
+                    "model": {
+                        "type": "select",
+                        "options": ["fire-red-ocr"],
+                        "default": "",
+                        "description": "请求级模型变体覆盖（留空=使用激活变体）",
                     },
                 },
             },

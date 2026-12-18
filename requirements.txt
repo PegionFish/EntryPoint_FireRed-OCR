@@ -26,3 +26,4 @@ Pillow>=10.0.0
 # 本适配器封装图片 OCR 推理路径；recognize_pdf（AI_Applications Parity）用
 # pypdfium2 渲染 PDF（免系统 Poppler，pdf2image 优先、pypdfium2 回退）。
 pypdfium2>=4.0.0
+modelscope
